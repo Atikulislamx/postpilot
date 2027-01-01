@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+config.json
+scheduler_state.json
+*.exe
+dist/
+build/
