@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import shutil
 import re
 import sys
 import threading
@@ -34,7 +35,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 APP_NAME = "PostPilot by Atikul Islam Rabbi"
-VERSION = "1.0.1"
+VERSION = "1.1.0"
 MAX_SCHEDULED = 50  # hard cap: at most 50 videos scheduled at once
 CREDIT = "Developed by Atikul Islam Rabbi"
 CREDIT_URL = "https://atikulislam.me"
@@ -122,7 +123,8 @@ def scan_folder(folder: str) -> list[str]:
         return []
     found, seen = [], set()
     for p in sorted(root.rglob("*")):
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS:
+        if (p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
+                and "Scheduled_PostPilot" not in p.parts):
             key = (p.name.lower(), p.stat().st_size)
             if key in seen:      # same file copied twice - skip duplicate
                 continue
@@ -410,6 +412,24 @@ def run_item(config: dict, item: QueueItem, log: LogFn, dry_run: bool = False) -
         item.error = ""
 
 
+def move_to_scheduled(item: QueueItem, log: LogFn) -> None:
+    """Move a successfully scheduled video into a 'Scheduled_PostPilot'
+    subfolder next to it, so it can never be queued twice."""
+    src = Path(item.path)
+    if not src.exists():
+        return
+    dest_dir = src.parent / "Scheduled_PostPilot"
+    dest_dir.mkdir(exist_ok=True)
+    dest = dest_dir / src.name
+    counter = 1
+    while dest.exists():
+        dest = dest_dir / f"{src.stem}_{counter}{src.suffix}"
+        counter += 1
+    shutil.move(str(src), str(dest))
+    item.path = str(dest)
+    log(f"[Moved] {src.name} -> Scheduled_PostPilot/")
+
+
 # --------------------------------------------------------------------- GUI
 def launch_gui() -> None:
     import tkinter as tk
@@ -496,6 +516,11 @@ def launch_gui() -> None:
     lang_var = tk.StringVar(value=config["settings"].get("language", "bn"))
     ttk.Combobox(row2, textvariable=lang_var, values=["bn", "en"],
                  width=5, state="readonly").pack(side="left", padx=6)
+    move_var = tk.BooleanVar(value=True)
+    tk.Checkbutton(row2, text="Move scheduled to Scheduled_PostPilot folder",
+                   variable=move_var, bg=BG, fg=TEXT, selectcolor=PANEL,
+                   activebackground=BG, activeforeground=TEXT,
+                   font=("Segoe UI", 10)).pack(side="left", padx=10)
     dry_var = tk.BooleanVar(value=True)
     tk.Checkbutton(row2, text="Dry run (test, no upload)", variable=dry_var,
                    bg=BG, fg=CYAN, selectcolor=PANEL, activebackground=BG,
@@ -581,6 +606,11 @@ def launch_gui() -> None:
                 if stop_event.is_set():
                     break
                 run_item(config, item, log, dry_run=dry_var.get())
+                if item.status == "done" and move_var.get() and not dry_var.get():
+                    try:
+                        move_to_scheduled(item, log)
+                    except Exception as exc:
+                        log(f"[WARNING] Could not move {Path(item.path).name}: {exc}")
                 save_state(items)
                 root.after(0, refresh_queue)
                 if dry_var.get():
