@@ -1,0 +1,31 @@
+name: Build portable Windows EXE and attach to release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v1.0.0)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install requests pyinstaller
+      - name: Build EXE
+        run: python -m PyInstaller --onefile --windowed --name PostPilot postpilot.py
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: PostPilot by Atikul Islam Rabbi ${{ inputs.tag }}
+          files: dist/PostPilot.exe
+          generate_release_notes: true
