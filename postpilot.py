@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 APP_NAME = "PostPilot by Atikul Islam Rabbi"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 MAX_SCHEDULED = 50  # hard cap: at most 50 videos scheduled at once
 CREDIT = "Developed by Atikul Islam Rabbi"
 CREDIT_URL = "https://atikulislam.me"
@@ -394,6 +394,11 @@ def run_item(config: dict, item: QueueItem, log: LogFn, dry_run: bool = False) -
         except Exception as exc:  # keep going with other platforms
             errors.append(f"{platform}: {exc}")
             log(f"[ERROR] {platform}: {exc}")
+    if dry_run:
+        item.status = "pending"   # a test run never consumes the queue
+        item.results = {}
+        item.error = ""
+        return
     if errors and len(errors) == len(item.platforms):
         item.status = "failed"
         item.error = "; ".join(errors)
@@ -588,7 +593,7 @@ def launch_gui() -> None:
             return
         stop_event.clear()
         start_btn.config(state="disabled")
-        log("Scheduler started" + (" (DRY RUN)" if dry_var.get() else "") + ".")
+        log("Scheduler started" + (" (DRY RUN - nothing will upload)" if dry_var.get() else " - real uploads") + ".")
         threading.Thread(target=worker, daemon=True).start()
 
     btn_row = tk.Frame(queue_tab, bg=BG); btn_row.pack(fill="x", pady=(0, 6))
