@@ -46,6 +46,22 @@ no password sharing).
    (OAuth Playground works). Paste all three in Settings.
    Uploads are private with `publishAt`; YouTube publishes on schedule.
 
+## AI Engine (v2.0)
+
+Settings → AI Engine: choose **Gemini / OpenAI / Groq / OpenRouter /
+Ollama (local) / None** and paste your own API key. With AI on, PostPilot
+looks at video frames and writes the Bangla/English caption, hashtags and
+first comment per video, picks the best thumbnail frame, and warns about
+watermark/policy risks. If one provider's quota ends, it automatically
+falls back to the next. With **None**, captions are still unique for every
+video (built from filename + rotating templates, never repeated).
+
+Also in v2.0: **Clear queue** button (wrong folder? start fresh),
+**Edit selected** (change any video's date, time, caption, first comment),
+**AI best times** (analyses your Page's recent posts and sets the hours
+that get the most engagement), and scheduled videos move to a
+`Scheduled_PostPilot` folder so they never queue twice.
+
 ## Honest limits
 
 - Post only content you own or have rights to. Reposting others' videos

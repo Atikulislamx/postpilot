@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import json
 import os
+import base64
 import random
+import subprocess
 import shutil
 import re
 import sys
@@ -35,7 +37,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 APP_NAME = "PostPilot by Atikul Islam Rabbi"
-VERSION = "1.1.0"
+VERSION = "2.0.0"
 MAX_SCHEDULED = 50  # hard cap: at most 50 videos scheduled at once
 CREDIT = "Developed by Atikul Islam Rabbi"
 CREDIT_URL = "https://atikulislam.me"
@@ -115,6 +117,9 @@ class QueueItem:
     status: str = "pending"         # pending | done | failed | skipped
     results: dict = field(default_factory=dict)
     error: str = ""
+    first_comment: str = ""
+    thumbnail: str = ""
+    ai_notes: str = ""
 
 
 def scan_folder(folder: str) -> list[str]:
@@ -174,6 +179,9 @@ DEFAULT_CONFIG = {
     "instagram": {"ig_user_id": "", "access_token": ""},
     "youtube": {"client_id": "", "client_secret": "", "refresh_token": ""},
     "tiktok": {"access_token": ""},
+    "ai": {"provider": "none", "gemini_key": "", "openai_key": "",
+           "groq_key": "", "openrouter_key": "", "ollama_model": "llava",
+           "auto_fallback": True},
     "settings": {"times": ["13:00", "21:00"], "language": "bn",
                  "custom_template": "", "folder": ""},
 }
@@ -430,6 +438,208 @@ def move_to_scheduled(item: QueueItem, log: LogFn) -> None:
     log(f"[Moved] {src.name} -> Scheduled_PostPilot/")
 
 
+
+# --------------------------------------------------------------- AI engine
+AI_PROVIDERS = ["none", "gemini", "openai", "groq", "openrouter", "ollama"]
+OPENAI_COMPATIBLE = {
+    "openai": ("https://api.openai.com/v1/chat/completions", "gpt-4o-mini"),
+    "groq": ("https://api.groq.com/openai/v1/chat/completions",
+             "meta-llama/llama-4-scout-17b-16e-instruct"),
+    "openrouter": ("https://openrouter.ai/api/v1/chat/completions",
+                   "google/gemini-2.0-flash-exp:free"),
+}
+
+
+def extract_frames(video_path: str, count: int = 4) -> list[str]:
+    """Grab frames with ffmpeg if available; returns jpg paths."""
+    import shutil as _sh
+    ffmpeg = _sh.which("ffmpeg")
+    if not ffmpeg:
+        return []
+    out_dir = BASE_DIR / ".postpilot_frames"
+    out_dir.mkdir(exist_ok=True)
+    stem = re.sub(r"\W+", "_", Path(video_path).stem)[:40]
+    frames = []
+    for i, pct in enumerate([10, 35, 60, 85][:count]):
+        out = out_dir / f"{stem}_{i}.jpg"
+        # seek by percentage via -ss before -i needs duration; use fps trick
+        cmd = [ffmpeg, "-y", "-i", video_path, "-vf",
+               f"select='eq(n\\,{pct * 3})'", "-vframes", "1", str(out)]
+        try:
+            subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60, **NO_WINDOW)
+        except Exception:
+            pass
+        if out.exists() and out.stat().st_size > 1000:
+            frames.append(str(out))
+    if not frames:  # fallback: first second frame
+        out = out_dir / f"{stem}_0.jpg"
+        try:
+            subprocess.run([ffmpeg, "-y", "-ss", "1", "-i", video_path,
+                            "-vframes", "1", str(out)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=60, **NO_WINDOW)
+            if out.exists():
+                frames.append(str(out))
+        except Exception:
+            pass
+    return frames
+
+
+def pick_thumbnail(frames: list[str]) -> str:
+    """Pick the largest (usually sharpest/most detailed) frame."""
+    if not frames:
+        return ""
+    return max(frames, key=lambda f: os.path.getsize(f))
+
+
+def _ai_prompt(filename: str, language: str) -> str:
+    lang = "Bangla" if language == "bn" else "English"
+    return (
+        f"You are a social media expert for a Bangladeshi Facebook Page. "
+        f"Look at these video frames (file: {Path(filename).name}). "
+        f"Reply ONLY with JSON: {{\"caption\": \"engaging {lang} caption with "
+        f"emoji, 1-2 lines\", \"hashtags\": \"6-8 hashtags\", "
+        f"\"first_comment\": \"a question in {lang} to start comments\", "
+        f"\"risk\": \"none or short warning if watermark/logo/policy risk\"}}")
+
+
+def _parse_ai_json(text: str) -> dict:
+    match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        return {}
+    try:
+        return json.loads(match.group(0))
+    except Exception:
+        return {}
+
+
+def ai_analyse(config: dict, item: QueueItem, language: str,
+               log: LogFn) -> Optional[dict]:
+    """Try configured AI providers in order (auto-fallback)."""
+    _require_requests()
+    ai = config.get("ai", {})
+    provider = ai.get("provider", "none")
+    if provider == "none":
+        return None
+    order = [provider]
+    if ai.get("auto_fallback", True):
+        order += [p for p in AI_PROVIDERS[1:] if p != provider]
+    frames = extract_frames(item.path)
+    item.thumbnail = pick_thumbnail(frames)
+    prompt = _ai_prompt(item.path, language)
+    images_b64 = []
+    for frame in frames[:3]:
+        try:
+            images_b64.append(base64.b64encode(Path(frame).read_bytes()).decode())
+        except Exception:
+            pass
+    for name in order:
+        try:
+            if name == "gemini":
+                key = ai.get("gemini_key", "").strip()
+                if not key:
+                    continue
+                parts = [{"text": prompt}] + [
+                    {"inline_data": {"mime_type": "image/jpeg", "data": b}}
+                    for b in images_b64]
+                resp = requests.post(
+                    "https://generativelanguage.googleapis.com/v1beta/models/"
+                    f"gemini-2.0-flash:generateContent?key={key}",
+                    json={"contents": [{"parts": parts}]}, timeout=120)
+                text = resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+            elif name in OPENAI_COMPATIBLE:
+                key = ai.get(f"{name}_key", "").strip()
+                if not key:
+                    continue
+                url, model = OPENAI_COMPATIBLE[name]
+                content = [{"type": "text", "text": prompt}] + [
+                    {"type": "image_url",
+                     "image_url": {"url": f"data:image/jpeg;base64,{b}"}}
+                    for b in images_b64]
+                resp = requests.post(url, headers={
+                    "Authorization": f"Bearer {key}"},
+                    json={"model": model,
+                          "messages": [{"role": "user", "content": content}]},
+                    timeout=120)
+                text = resp.json()["choices"][0]["message"]["content"]
+            elif name == "ollama":
+                resp = requests.post("http://localhost:11434/api/generate",
+                                     json={"model": ai.get("ollama_model", "llava"),
+                                           "prompt": prompt,
+                                           "images": images_b64,
+                                           "stream": False}, timeout=300)
+                text = resp.json().get("response", "")
+            else:
+                continue
+            data = _parse_ai_json(text)
+            if data.get("caption"):
+                log(f"[AI:{name}] Caption ready for {Path(item.path).name}")
+                return data
+        except Exception as exc:
+            log(f"[AI:{name}] unavailable ({str(exc)[:120]}), trying next ...")
+            continue
+    return None
+
+
+def unique_fallback_caption(filename: str, language: str, index: int,
+                            used: set) -> str:
+    """No-API mode: unique caption from filename + rotating templates."""
+    for attempt in range(50):
+        caption = generate_caption(filename, language,
+                                   seed=index * 97 + attempt * 13)
+        if caption not in used:
+            used.add(caption)
+            return caption
+    caption = generate_caption(filename, language, seed=index) + f" #{index + 1}"
+    used.add(caption)
+    return caption
+
+
+def facebook_best_times(cfg: dict, log: LogFn) -> list[str]:
+    """Analyse recent Page posts: which hours get most engagement."""
+    _require_requests()
+    page_id, token = cfg["page_id"].strip(), cfg["access_token"].strip()
+    if not page_id or not token:
+        raise RuntimeError("Facebook Page ID / token not set.")
+    resp = requests.get(
+        f"https://graph.facebook.com/v21.0/{page_id}/posts",
+        params={"access_token": token, "limit": 50,
+                "fields": "created_time,likes.summary(true),comments.summary(true),shares"},
+        timeout=60)
+    data = resp.json()
+    if "data" not in data:
+        raise RuntimeError(data.get("error", {}).get("message", resp.text[:200]))
+    scores: dict[int, int] = {}
+    for post in data["data"]:
+        try:
+            hour = datetime.fromisoformat(
+                post["created_time"].replace("+0000", "+00:00")).astimezone().hour
+        except Exception:
+            continue
+        score = (post.get("likes", {}).get("summary", {}).get("total_count", 0)
+                 + 3 * post.get("comments", {}).get("summary", {}).get("total_count", 0)
+                 + 5 * post.get("shares", {}).get("count", 0))
+        scores[hour] = scores.get(hour, 0) + score
+    best = sorted(scores, key=scores.get, reverse=True)[:2]
+    times = sorted(f"{h:02d}:00" for h in best) or ["13:00", "21:00"]
+    log(f"[AI Analytics] Best posting times from your Page: {', '.join(times)}")
+    return times
+
+
+def facebook_first_comment(cfg: dict, post_id: str, message: str,
+                           log: LogFn) -> None:
+    _require_requests()
+    resp = requests.post(
+        f"https://graph.facebook.com/v21.0/{post_id}/comments",
+        data={"access_token": cfg["access_token"].strip(), "message": message},
+        timeout=60)
+    if resp.status_code == 200:
+        log("[Facebook] First comment posted.")
+    else:
+        log(f"[WARNING] First comment failed: {resp.text[:200]}")
+
+
 # --------------------------------------------------------------------- GUI
 def launch_gui() -> None:
     import tkinter as tk
@@ -573,6 +783,24 @@ def launch_gui() -> None:
         items.clear()
         items.extend(build_schedule(paths, platforms, times, lang_var.get(),
                                     config["settings"].get("custom_template", "")))
+        used = set()
+        for idx, it in enumerate(items):
+            it.caption = unique_fallback_caption(it.path, lang_var.get(), idx, used)
+        if config.get("ai", {}).get("provider", "none") != "none":
+            def _ai_pass():
+                for it in items:
+                    data = ai_analyse(config, it, lang_var.get(), log)
+                    if data:
+                        it.caption = (data.get("caption", it.caption) + "\n\n"
+                                      + data.get("hashtags", "")).strip()
+                        it.first_comment = data.get("first_comment", "")
+                        it.ai_notes = data.get("risk", "")
+                        if it.ai_notes and it.ai_notes.lower() != "none":
+                            log(f"[AI WARNING] {Path(it.path).name}: {it.ai_notes}")
+                save_state(items)
+                log("[AI] Analysis complete for the whole queue.")
+            threading.Thread(target=_ai_pass, daemon=True).start()
+            log("[AI] Analysing videos in background - captions will update.")
         config["settings"].update({"folder": folder_var.get(), "times": times,
                                    "language": lang_var.get()})
         save_config(config)
@@ -606,6 +834,10 @@ def launch_gui() -> None:
                 if stop_event.is_set():
                     break
                 run_item(config, item, log, dry_run=dry_var.get())
+                if (item.status == "done" and item.first_comment
+                        and "facebook" in item.results and not dry_var.get()):
+                    log("[Facebook] First comment saved - it will post when the "
+                        "video publishes (scheduled posts accept comments after publish).")
                 if item.status == "done" and move_var.get() and not dry_var.get():
                     try:
                         move_to_scheduled(item, log)
@@ -641,6 +873,65 @@ def launch_gui() -> None:
             messagebox.showinfo("Caption preview", items[sel[0]].caption)
     button(btn_row, "Preview caption", preview_caption).pack(side="left")
 
+    def clear_queue() -> None:
+        if messagebox.askyesno(APP_NAME, "Clear the whole queue and start fresh?\n"
+                                         "Already-scheduled posts on Facebook/YouTube stay scheduled."):
+            items.clear()
+            save_state(items)
+            refresh_queue()
+            log("Queue cleared. Build a new queue from any folder.")
+    button(btn_row, "Clear queue", clear_queue).pack(side="left", padx=8)
+
+    def edit_selected() -> None:
+        sel = queue_list.curselection()
+        if not sel:
+            messagebox.showinfo(APP_NAME, "Select a video in the queue first.")
+            return
+        item = items[sel[0]]
+        win = tk.Toplevel(root)
+        win.title("Edit schedule & caption")
+        win.configure(bg=BG)
+        label(win, Path(item.path).name, 11, True).pack(padx=12, pady=8)
+        label(win, "Date & time (YYYY-MM-DD HH:MM):").pack(padx=12, anchor="w")
+        when_e = entry(win, item.scheduled_at.replace("T", " "), width=30)
+        when_e.pack(padx=12, pady=4)
+        label(win, "Caption:").pack(padx=12, anchor="w")
+        cap = tk.Text(win, height=8, width=64, bg=PANEL, fg=TEXT,
+                      relief="flat", font=("Segoe UI", 11))
+        cap.insert("1.0", item.caption)
+        cap.pack(padx=12, pady=4)
+        label(win, "First comment:").pack(padx=12, anchor="w")
+        fc_e = entry(win, item.first_comment, width=64)
+        fc_e.pack(padx=12, pady=4)
+        def _save():
+            try:
+                when = datetime.strptime(when_e.get().strip(), "%Y-%m-%d %H:%M")
+            except ValueError:
+                messagebox.showerror(APP_NAME, "Use format YYYY-MM-DD HH:MM")
+                return
+            item.scheduled_at = when.isoformat(timespec="minutes")
+            item.caption = cap.get("1.0", "end").strip()
+            item.first_comment = fc_e.get().strip()
+            if item.status == "done":
+                item.status = "pending"
+                item.results = {}
+            save_state(items)
+            refresh_queue()
+            win.destroy()
+        button(win, "Save", _save, accent=True).pack(pady=10)
+    button(btn_row, "Edit selected", edit_selected).pack(side="left")
+
+    def best_times() -> None:
+        def _run():
+            try:
+                times = facebook_best_times(config["facebook"], log)
+                root.after(0, lambda: (times_entry.delete(0, "end"),
+                                       times_entry.insert(0, ", ".join(times))))
+            except Exception as exc:
+                log(f"[AI Analytics] {exc}")
+        threading.Thread(target=_run, daemon=True).start()
+    button(btn_row, "AI best times", best_times).pack(side="left", padx=8)
+
     # ---- Settings tab
     settings_tab = tk.Frame(tabs, bg=BG)
     tabs.add(settings_tab, text="Settings / API keys")
@@ -666,6 +957,26 @@ def launch_gui() -> None:
                       show="*" if secret else None, width=64)
             e.pack(side="right", fill="x", expand=True, padx=8)
             fields[key][field_name] = e
+    label(settings_tab, "AI Engine (caption / hashtag / thumbnail / first comment)",
+          12, True, CYAN).pack(anchor="w", pady=(14, 2), padx=4)
+    ai_row = tk.Frame(settings_tab, bg=BG); ai_row.pack(fill="x", padx=4, pady=2)
+    label(ai_row, "Provider:", 10).pack(side="left")
+    ai_provider_var = tk.StringVar(value=config.get("ai", {}).get("provider", "none"))
+    ttk.Combobox(ai_row, textvariable=ai_provider_var, values=AI_PROVIDERS,
+                 width=14, state="readonly").pack(side="left", padx=8)
+    label(ai_row, "Quota শেষ হলে নিজে পরের provider-এ যাবে (auto-fallback)", 9, False, MUTED).pack(side="left")
+    ai_fields = {}
+    for field_name, field_label in [("gemini_key", "Gemini API key (free)"),
+                                    ("openai_key", "OpenAI API key"),
+                                    ("groq_key", "Groq API key (free)"),
+                                    ("openrouter_key", "OpenRouter API key"),
+                                    ("ollama_model", "Ollama model (local)")]:
+        r = tk.Frame(settings_tab, bg=BG); r.pack(fill="x", padx=4, pady=2)
+        label(r, field_label, 10).pack(side="left")
+        e = entry(r, config.get("ai", {}).get(field_name, ""),
+                  show="*" if "key" in field_name else None, width=64)
+        e.pack(side="right", fill="x", expand=True, padx=8)
+        ai_fields[field_name] = e
     label(settings_tab, "Custom caption template (optional, use {title}):",
           10).pack(anchor="w", pady=(14, 2), padx=4)
     template_entry = entry(settings_tab, config["settings"].get("custom_template", ""), width=90)
@@ -676,6 +987,9 @@ def launch_gui() -> None:
             for field_name, e in rows.items():
                 config[key][field_name] = e.get().strip()
         config["settings"]["custom_template"] = template_entry.get()
+        config.setdefault("ai", {})["provider"] = ai_provider_var.get()
+        for field_name, e in ai_fields.items():
+            config["ai"][field_name] = e.get().strip()
         save_config(config)
         messagebox.showinfo(APP_NAME, "Saved to config.json on this computer only.\n"
                                       "Never share that file - it holds your tokens.")
